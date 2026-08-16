@@ -291,49 +291,19 @@ def play_audio(file_path):
     except subprocess.CalledProcessError as e:
         print(f"Error playing audio: {e}", file=sys.stderr)
 
-def main():
-    parser = argparse.ArgumentParser(description="Anki TTS CLI for GoldenDict")
-    parser.add_argument("text", nargs="?", help="Text to speak")
-    parser.add_argument("lang", help="Language code (e.g. en, de, ru)")
-    parser.add_argument("--play", action="store_true", default=True, help="Play the audio (default)")
-    parser.add_argument("--no-play", action="store_false", dest="play", help="Do not play audio")
-    parser.add_argument("--output", help="Output file path (optional)")
-    parser.add_argument("--clipboard", action="store_true", help="Use text from clipboard")
-    
-    args = parser.parse_args()
-
-    text = args.text
-    if args.clipboard:
-        if pyperclip is None:
-            print("Error: pyperclip module not found. Cannot read clipboard.", file=sys.stderr)
-            sys.exit(1)
-        text = pyperclip.paste()
-        print(f"Read from clipboard: {text}")
-
-    if not text:
-        print("Error: No text provided.", file=sys.stderr)
-        parser.print_help()
-        sys.exit(1)
-
-    lang = args.lang
-    conf = load_config()
-
+def resolve_and_get_audio(item_text, lang, conf):
     # --- 1. Audio Dictionary Lookup ---
-    found_file = find_in_audio_dictionary(text, lang, conf)
+    found_file = find_in_audio_dictionary(item_text, lang, conf)
     if found_file:
         print(f"Found in Audio Dictionary: {found_file}")
-        if args.play:
-            play_audio(found_file)
-        if args.output:
-            shutil.copy2(found_file, args.output)
-        return
+        return found_file
 
     # --- 2. Determine Cache/Temp Path ---
     persistent_enabled = conf.get("persistent_cache_enabled", False)
     custom_path = conf.get("persistent_cache_path", "").strip()
     
     # Construct a filename hash
-    hash_str = hashlib.md5(f"{text}_{lang}".encode('utf-8')).hexdigest()
+    hash_str = hashlib.md5(f"{item_text}_{lang}".encode('utf-8')).hexdigest()
     
     cache_dir = None
     if persistent_enabled:
@@ -373,7 +343,7 @@ def main():
     if cycle_tts and enable_gtts and enable_piper:
         cache_dir = get_cache_dir(conf)
         state = load_state(cache_dir, "tts_cycle")
-        key = f"{text}|{lang}"
+        key = f"{item_text}|{lang}"
         
         if key in state:
             current_engine = state[key]
@@ -402,7 +372,7 @@ def main():
                 break
             # Generate
             print("Generating Piper TTS...")
-            if run_piper_tts(text, lang, piper_file, conf):
+            if run_piper_tts(item_text, lang, piper_file, conf):
                 final_file = piper_file
                 break
         
@@ -414,10 +384,57 @@ def main():
                 break
             # Generate
             print("Generating gTTS...")
-            if run_gtts_with_timeout(text, lang, gtts_file, conf):
+            if run_gtts_with_timeout(item_text, lang, gtts_file, conf):
                 final_file = gtts_file
                 break
 
+    return final_file
+
+def main():
+    parser = argparse.ArgumentParser(description="Anki TTS CLI for GoldenDict")
+    parser.add_argument("text", nargs="?", help="Text to speak")
+    parser.add_argument("lang", help="Language code (e.g. en, de, ru)")
+    parser.add_argument("--play", action="store_true", default=True, help="Play the audio (default)")
+    parser.add_argument("--no-play", action="store_false", dest="play", help="Do not play audio")
+    parser.add_argument("--output", help="Output file path (optional)")
+    parser.add_argument("--clipboard", action="store_true", help="Use text from clipboard")
+    
+    args = parser.parse_args()
+
+    text = args.text
+    if args.clipboard:
+        if pyperclip is None:
+            print("Error: pyperclip module not found. Cannot read clipboard.", file=sys.stderr)
+            sys.exit(1)
+        text = pyperclip.paste()
+        print(f"Read from clipboard: {text}")
+
+    if not text:
+        print("Error: No text provided.", file=sys.stderr)
+        parser.print_help()
+        sys.exit(1)
+
+    lang = args.lang
+    conf = load_config()
+
+    if "|||" in text:
+        tokens = [t.strip() for t in text.split("|||") if t.strip()]
+        if not tokens:
+            print("Error: No valid tokens after splitting delimiter.", file=sys.stderr)
+            sys.exit(1)
+        for token in tokens:
+            audio_file = resolve_and_get_audio(token, lang, conf)
+            if audio_file:
+                if args.play:
+                    play_audio(audio_file)
+                if args.output:
+                    if args.output != audio_file:
+                        shutil.copy2(audio_file, args.output)
+            else:
+                print(f"Failed to find or generate audio for '{token}'.", file=sys.stderr)
+        return
+
+    final_file = resolve_and_get_audio(text, lang, conf)
     if final_file:
         if args.play:
             play_audio(final_file)
