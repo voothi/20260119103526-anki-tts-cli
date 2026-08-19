@@ -38,3 +38,6 @@ gd_log.txt
 20250421115831-anki-gtts-player/
 20260106194644-goldendict-roaming-data/
 20260113230706-goldendict/
+
+venv/
+__pycache__/
