@@ -283,13 +283,9 @@ def play_audio(file_path):
     # Attempt to find ffplay
     ffplay = shutil.which("ffplay")
     if not ffplay:
-        print("Error: ffplay not found in PATH. Cannot play audio.", file=sys.stderr)
-        return
+        raise RuntimeError("ffplay not found in PATH. Cannot dispatch host playback.")
 
-    try:
-        subprocess.run([ffplay, "-nodisp", "-autoexit", "-loglevel", "quiet", file_path], check=True)
-    except subprocess.CalledProcessError as e:
-        print(f"Error playing audio: {e}", file=sys.stderr)
+    subprocess.run([ffplay, "-nodisp", "-autoexit", "-loglevel", "quiet", file_path], check=True)
 
 def resolve_and_get_audio(item_text, lang, conf):
     # --- 1. Audio Dictionary Lookup ---
@@ -397,6 +393,7 @@ def main():
     parser.add_argument("--play", action="store_true", default=True, help="Play the audio (default)")
     parser.add_argument("--no-play", action="store_false", dest="play", help="Do not play audio")
     parser.add_argument("--output", help="Output file path (optional)")
+    parser.add_argument("--stateless", action="store_true", help="Synthesize only the configured engine; no cache, dictionary, cycling or fallback")
     parser.add_argument("--clipboard", action="store_true", help="Use text from clipboard")
     
     args = parser.parse_args()
@@ -417,6 +414,10 @@ def main():
     lang = args.lang
     conf = load_config()
 
+    if args.stateless:
+        synthesize_stateless(text, lang, conf, args)
+        return
+
     if "|||" in text:
         tokens = [t.strip() for t in text.split("|||") if t.strip()]
         if not tokens:
@@ -431,7 +432,7 @@ def main():
                     if args.output != audio_file:
                         shutil.copy2(audio_file, args.output)
             else:
-                print(f"Failed to find or generate audio for '{token}'.", file=sys.stderr)
+                raise RuntimeError('Failed to find or generate a host audio segment')
         return
 
     final_file = resolve_and_get_audio(text, lang, conf)
@@ -444,6 +445,31 @@ def main():
     else:
         print("Failed to find or generate audio.", file=sys.stderr)
         sys.exit(1)
+
+def synthesize_stateless(text, lang, conf, args):
+    """Canonical media port; legacy playback/cache policy remains separate."""
+    if args.play or not args.output or '|||' in text:
+        raise ValueError('Stateless synthesis requires --no-play, --output and one segment')
+    engine = conf.get('tts_engine', 'gTTS')
+    synthesize = {'gTTS': stateless_gtts, 'Piper': stateless_piper}.get(engine)
+    if synthesize is None:
+        raise ValueError('Unknown configured TTS engine')
+    synthesize(text, lang, conf, args.output)
+
+
+def stateless_gtts(text, lang, conf, output):
+    if not conf.get('gtts_enabled', True) or gTTS is None:
+        raise RuntimeError('Configured gTTS engine is unavailable')
+    # The owning caller bounds and cancels this whole process. No orphan thread.
+    gTTS(text=text, lang=lang, lang_check=False, slow=False).save(output)
+
+
+def stateless_piper(text, lang, conf, output):
+    if not conf.get('piper_enabled', True):
+        raise RuntimeError('Configured Piper engine is disabled')
+    if not run_piper_tts(text, lang, output, conf):
+        raise RuntimeError('Configured Piper synthesis failed')
+
 
 if __name__ == "__main__":
     main()
