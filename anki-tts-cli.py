@@ -8,6 +8,7 @@ import subprocess
 import threading
 import shutil
 import hashlib
+import socket
 from pathlib import Path
 
 # --- Paths & Setup ---
@@ -226,11 +227,22 @@ def run_piper_tts(text, lang, output_path, conf):
                 pass
         return False
 
+def configure_gtts_network(conf):
+    timeout = float(conf.get("gtts_timeout_sec", 5) or 5)
+    if timeout > 0:
+        socket.setdefaulttimeout(timeout)
+    try:
+        import urllib3.util.connection as uconn
+        uconn.allowed_gai_family = lambda: socket.AF_INET
+    except Exception:
+        pass
+
 def run_gtts_with_timeout(text, lang, output_path, conf):
     if gTTS is None:
         print("gTTS module not available.", file=sys.stderr)
         return False
 
+    configure_gtts_network(conf)
     timeout = conf.get("gtts_timeout_sec", 5)
     result_container = {}
     
@@ -460,6 +472,7 @@ def synthesize_stateless(text, lang, conf, args):
 def stateless_gtts(text, lang, conf, output):
     if not conf.get('gtts_enabled', True) or gTTS is None:
         raise RuntimeError('Configured gTTS engine is unavailable')
+    configure_gtts_network(conf)
     # The owning caller bounds and cancels this whole process. No orphan thread.
     gTTS(text=text, lang=lang, lang_check=False, slow=False).save(output)
 
