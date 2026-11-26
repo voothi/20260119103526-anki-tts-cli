@@ -278,27 +278,6 @@ def transact_cycle_state(cache_dir, state_name, updater):
         return result
 
 
-def load_state(cache_dir, state_name):
-    if not cache_dir:
-        return {}
-    state_file = os.path.join(cache_dir, f"{state_name}_state.json")
-    if not os.path.exists(state_file):
-        return {}
-    with open(state_file, "r", encoding="utf-8") as fh:
-        parsed = json.load(fh)
-    if not isinstance(parsed, dict):
-        raise RuntimeError(f"Invalid cycle state structure: {state_name}_state.json")
-    return parsed
-
-
-def save_state(cache_dir, state_name, state):
-    if not cache_dir:
-        return
-    state_file = os.path.join(cache_dir, f"{state_name}_state.json")
-    with _named_mutex(_state_lock_key(cache_dir, state_name)):
-        _atomic_write_json(state_file, state)
-
-
 def _private_stage_path(output_path, suffix):
     parent = os.path.dirname(os.path.abspath(output_path))
     os.makedirs(parent, exist_ok=True)
@@ -449,20 +428,59 @@ def run_piper_tts(text, lang, output_path, conf, output_copy=None):
         stage_path,
     ]
 
+    timeout_sec = conf.get("piper_timeout_sec", 30.0)
+    try:
+        timeout_sec = float(timeout_sec)
+    except (TypeError, ValueError):
+        timeout_sec = 30.0
+    if not math.isfinite(timeout_sec) or timeout_sec <= 0:
+        timeout_sec = 30.0
+
     try:
         creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-        process = subprocess.run(
+        proc = subprocess.Popen(
             command,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             creationflags=creation_flags,
         )
-        if process.returncode == 0 and os.path.exists(stage_path) and 0 < os.path.getsize(stage_path) <= MAX_AUDIO_BYTES:
+        stderr_chunks = []
+        stderr_bytes = 0
+        max_stderr = 65536
+
+        def _drain_stderr():
+            nonlocal stderr_bytes
+            if proc.stderr is None:
+                return
+            try:
+                while True:
+                    chunk = proc.stderr.read(4096)
+                    if not chunk:
+                        break
+                    if stderr_bytes < max_stderr:
+                        keep = chunk[: max_stderr - stderr_bytes]
+                        stderr_chunks.append(keep)
+                        stderr_bytes += len(keep)
+            finally:
+                proc.stderr.close()
+
+        drain_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        drain_thread.start()
+        try:
+            returncode = proc.wait(timeout=timeout_sec)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+            drain_thread.join(timeout=1.0)
+            print(f"Piper TTS Error: process timed out after {timeout_sec} seconds", file=sys.stderr)
+            return False
+        drain_thread.join(timeout=1.0)
+        stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+        if returncode == 0 and os.path.exists(stage_path) and 0 < os.path.getsize(stage_path) <= MAX_AUDIO_BYTES:
             _publish_media_file(stage_path, output_path, output_copy=output_copy)
             return True
-        print(f"Piper TTS Error: {redact_text(process.stderr, text)}", file=sys.stderr)
+        print(f"Piper TTS Error: {redact_text(stderr_text, text)}", file=sys.stderr)
         return False
     except Exception as exc:
         print(f"Failed to run Piper TTS process: {redact_text(exc, text)}", file=sys.stderr)
@@ -508,7 +526,7 @@ def _decode_gtts_line(line, out):
     decoded_line = line.decode("utf-8", errors="replace")
     if "jQ1olc" not in decoded_line:
         return
-    match = re.search(r'jQ1olc","\[\\"(.*)\\"]', decoded_line)
+    match = re.search(r'jQ1olc","\[\\"([A-Za-z0-9+/=]+)\\"]', decoded_line)
     if not match:
         raise gTTSError("No audio stream in gTTS response")
     audio = base64.b64decode(match.group(1).encode("ascii"))
@@ -546,17 +564,25 @@ def _read_bounded_gtts_response(resp, deadline, cancel_event, out, resp_bytes):
     return resp_bytes
 
 
-def _stream_gtts_memory(text, lang, deadline, cancel_event, active_refs):
+def _set_active_ref(active_refs, refs_lock, key, value):
+    with refs_lock:
+        if value is None:
+            active_refs.pop(key, None)
+        else:
+            active_refs[key] = value
+
+
+def _stream_gtts_memory(text, lang, deadline, cancel_event, active_refs, refs_lock=None):
+    lock = refs_lock if refs_lock is not None else threading.Lock()
     tts = gTTS(text=text, lang=lang, lang_check=False, slow=False)
     if hasattr(tts, "_prepare_requests") and requests is not None:
         reqs = tts._prepare_requests()
         out = bytearray()
         resp_bytes = 0
         proxies = urllib.request.getproxies()
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            with requests.Session() as sess:
-                active_refs["session"] = sess
+        with requests.Session() as sess:
+            _set_active_ref(active_refs, lock, "session", sess)
+            try:
                 adapter = _IPv4HTTPAdapter()
                 sess.mount("http://", adapter)
                 sess.mount("https://", adapter)
@@ -570,17 +596,18 @@ def _stream_gtts_memory(text, lang, deadline, cancel_event, active_refs):
                         pr,
                         stream=True,
                         proxies=proxies,
-                        verify=False,
+                        verify=True,
                         timeout=(remaining, remaining),
                     )
-                    active_refs["response"] = resp
+                    _set_active_ref(active_refs, lock, "response", resp)
                     try:
                         resp.raise_for_status()
                         resp_bytes = _read_bounded_gtts_response(resp, deadline, cancel_event, out, resp_bytes)
                     finally:
-                        active_refs.pop("response", None)
+                        _set_active_ref(active_refs, lock, "response", None)
                         resp.close()
-                active_refs.pop("session", None)
+            finally:
+                _set_active_ref(active_refs, lock, "session", None)
         if not out:
             raise RuntimeError("gTTS produced empty audio")
         return bytes(out)
@@ -621,14 +648,15 @@ def _release_gtts_worker_slot():
         _GTTS_ACTIVE_WORKERS = max(0, _GTTS_ACTIVE_WORKERS - 1)
 
 
-def _abort_active_refs(active_refs):
-    resp = active_refs.get("response")
+def _abort_active_refs(active_refs, refs_lock):
+    with refs_lock:
+        resp = active_refs.pop("response", None)
+        sess = active_refs.pop("session", None)
     if resp is not None:
         try:
             resp.close()
         except Exception:
             pass
-    sess = active_refs.get("session")
     if sess is not None:
         try:
             sess.close()
@@ -636,26 +664,21 @@ def _abort_active_refs(active_refs):
             pass
 
 
-def run_gtts_with_timeout(text, lang, output_path, conf, output_copy=None):
-    timeout_sec = validate_gtts_timeout(conf)
-    if gTTS is None:
-        print("gTTS module not available.", file=sys.stderr)
-        return False
-
+def _synthesize_gtts_bytes_bounded(text, lang, timeout_sec):
     if not _acquire_gtts_worker_slot():
-        print("gTTS worker ceiling reached.", file=sys.stderr)
-        return False
+        raise RuntimeError("gTTS worker ceiling reached.")
 
     deadline = time.monotonic() + timeout_sec
     cancel_event = threading.Event()
     done_event = threading.Event()
     state_lock = threading.Lock()
+    refs_lock = threading.Lock()
     result = {"fenced": False, "data": None, "error": None}
     active_refs = {}
 
     def _worker():
         try:
-            data = _stream_gtts_memory(text, lang, deadline, cancel_event, active_refs)
+            data = _stream_gtts_memory(text, lang, deadline, cancel_event, active_refs, refs_lock)
             with state_lock:
                 if not result["fenced"] and not cancel_event.is_set():
                     result["data"] = data
@@ -678,11 +701,9 @@ def run_gtts_with_timeout(text, lang, output_path, conf, output_copy=None):
             result["fenced"] = True
             result["data"] = None
         cancel_event.set()
-        _abort_active_refs(active_refs)
-        # Bounded brief join lets socket-timed-out/cancelled worker exit cleanly without delaying fallback.
+        _abort_active_refs(active_refs, refs_lock)
         thread.join(timeout=0.05)
-        print(f"gTTS timed out after {timeout_sec} seconds.", file=sys.stderr)
-        return False
+        raise TimeoutError(f"gTTS timed out after {timeout_sec} seconds.")
 
     thread.join(timeout=0.05)
     with state_lock:
@@ -690,10 +711,25 @@ def run_gtts_with_timeout(text, lang, output_path, conf, output_copy=None):
         data = result["data"]
 
     if error is not None:
-        print(f"gTTS error: {redact_text(error, text)}", file=sys.stderr)
+        raise error
+    if not data:
+        raise RuntimeError("gTTS produced empty audio")
+    return data
+
+
+def run_gtts_with_timeout(text, lang, output_path, conf, output_copy=None):
+    timeout_sec = validate_gtts_timeout(conf)
+    if gTTS is None:
+        print("gTTS module not available.", file=sys.stderr)
         return False
 
-    if not data:
+    try:
+        data = _synthesize_gtts_bytes_bounded(text, lang, timeout_sec)
+    except TimeoutError as exc:
+        print(str(exc), file=sys.stderr)
+        return False
+    except Exception as exc:
+        print(f"gTTS error: {redact_text(exc, text)}", file=sys.stderr)
         return False
 
     try:
@@ -707,11 +743,17 @@ def run_gtts_with_timeout(text, lang, output_path, conf, output_copy=None):
 # --- Host Playback & Resolution Pipeline ---
 
 def play_audio(file_path):
-    """Plays audio file using ffplay or system default."""
+    """Plays audio file using ffplay."""
     ffplay = shutil.which("ffplay")
     if not ffplay:
         raise RuntimeError("ffplay not found in PATH. Cannot dispatch host playback.")
-    subprocess.run([ffplay, "-nodisp", "-autoexit", "-loglevel", "quiet", file_path], check=True)
+    creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    subprocess.run(
+        [ffplay, "-nodisp", "-autoexit", "-loglevel", "quiet", file_path],
+        stdin=subprocess.DEVNULL,
+        creationflags=creation_flags,
+        check=True,
+    )
 
 
 def resolve_and_get_audio(item_text, lang, conf, output_copy=None):
@@ -803,7 +845,7 @@ def stateless_gtts(text, lang, conf, output):
     if not conf.get("gtts_enabled", True) or gTTS is None:
         raise RuntimeError("Configured gTTS engine is unavailable")
     timeout_sec = validate_gtts_timeout(conf)
-    data = _stream_gtts_memory(text, lang, time.monotonic() + timeout_sec, threading.Event(), {})
+    data = _synthesize_gtts_bytes_bounded(text, lang, timeout_sec)
     _publish_media_bytes(data, output, ".mp3")
 
 
