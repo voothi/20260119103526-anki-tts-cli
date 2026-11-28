@@ -29,7 +29,9 @@ MAX_AUDIO_BYTES = 8 * 1024 * 1024
 MAX_GTTS_RESPONSE_BYTES = 12 * 1024 * 1024
 MAX_GTTS_WORKERS = 2
 DEFAULT_GTTS_TIMEOUT_SEC = 5.0
+DEFAULT_PIPER_TIMEOUT_SEC = 30.0
 MAX_GTTS_TIMEOUT_SEC = 60.0
+MAX_ENGINE_TIMEOUT_SEC = MAX_GTTS_TIMEOUT_SEC
 MUTEX_WAIT_MS = 5000
 STDERR_DIAG_LIMIT = 4096
 
@@ -82,7 +84,7 @@ except ImportError:
 _SECRET_PATTERN = re.compile(
     r"(?i)(bearer\s+)\S+|((?:api[_-]?key|secret[_-]?token|token|secret|password)\s*[=:]\s*)\S+"
 )
-_PATH_PATTERN = re.compile(r"[A-Za-z]:\\[^\s'\"]+|/(?:home|Users|tmp|var)/[^\s'\"]+")
+_PATH_PATTERN = re.compile(r"[A-Za-z]:[/\\][^\s'\"]*[^\s'\",]|/(?:home|Users|tmp|var)/[^\s'\"]*[^\s'\",]")
 
 
 def redact_text(message, user_text=""):
@@ -99,19 +101,28 @@ def redact_text(message, user_text=""):
     return text
 
 
-def validate_gtts_timeout(conf):
-    if "gtts_timeout_sec" not in conf:
-        return DEFAULT_GTTS_TIMEOUT_SEC
-    raw = conf["gtts_timeout_sec"]
+def validate_engine_timeout(raw, key_name, max_sec=MAX_ENGINE_TIMEOUT_SEC):
     if raw is None or isinstance(raw, bool):
-        raise ValueError("Invalid gtts_timeout_sec: expected positive finite number")
+        raise ValueError(f"Invalid {key_name}: expected positive finite number")
     try:
         value = float(raw)
     except (TypeError, ValueError) as exc:
-        raise ValueError("Invalid gtts_timeout_sec: expected positive finite number") from exc
-    if not math.isfinite(value) or value <= 0 or value > MAX_GTTS_TIMEOUT_SEC:
-        raise ValueError("Invalid gtts_timeout_sec: must be in (0, 60]")
+        raise ValueError(f"Invalid {key_name}: expected positive finite number") from exc
+    if not (math.isfinite(value) and 0 < value <= max_sec):
+        raise ValueError(f"Invalid {key_name}: must be in (0, {max_sec:g}]")
     return value
+
+
+def validate_gtts_timeout(conf):
+    if "gtts_timeout_sec" not in conf:
+        return DEFAULT_GTTS_TIMEOUT_SEC
+    return validate_engine_timeout(conf["gtts_timeout_sec"], "gtts_timeout_sec", max_sec=MAX_GTTS_TIMEOUT_SEC)
+
+
+def validate_piper_timeout(conf):
+    if "piper_timeout_sec" not in conf:
+        return DEFAULT_PIPER_TIMEOUT_SEC
+    return validate_engine_timeout(conf["piper_timeout_sec"], "piper_timeout_sec", max_sec=MAX_ENGINE_TIMEOUT_SEC)
 
 
 def _short_lang(lang):
@@ -404,7 +415,45 @@ def find_in_audio_dictionary(text, lang, conf):
 
 # --- Piper TTS ---
 
+def _start_stderr_drain(pipe, max_bytes=65536):
+    chunks = []
+
+    def _drain():
+        if pipe is None:
+            return
+        total = 0
+        try:
+            while True:
+                chunk = pipe.read(4096)
+                if not chunk:
+                    break
+                if total < max_bytes:
+                    keep = chunk[: max_bytes - total]
+                    chunks.append(keep)
+                    total += len(keep)
+        finally:
+            pipe.close()
+
+    thread = threading.Thread(target=_drain, daemon=True)
+    thread.start()
+    return thread, chunks
+
+
+def _reap_subprocess(proc, drain_thread):
+    try:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            proc.wait(timeout=5)
+    finally:
+        if drain_thread is not None:
+            drain_thread.join(timeout=1.0)
+
+
 def run_piper_tts(text, lang, output_path, conf, output_copy=None):
+    timeout_sec = validate_piper_timeout(conf)
     python_exe = conf.get("piper_python_path")
     script_path = conf.get("piper_script_path")
 
@@ -427,14 +476,8 @@ def run_piper_tts(text, lang, output_path, conf, output_copy=None):
         "--output-file",
         stage_path,
     ]
-
-    timeout_sec = conf.get("piper_timeout_sec", 30.0)
-    try:
-        timeout_sec = float(timeout_sec)
-    except (TypeError, ValueError):
-        timeout_sec = 30.0
-    if not math.isfinite(timeout_sec) or timeout_sec <= 0:
-        timeout_sec = 30.0
+    proc = None
+    drain_thread = None
 
     try:
         creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -445,34 +488,11 @@ def run_piper_tts(text, lang, output_path, conf, output_copy=None):
             stderr=subprocess.PIPE,
             creationflags=creation_flags,
         )
-        stderr_chunks = []
-        stderr_bytes = 0
-        max_stderr = 65536
-
-        def _drain_stderr():
-            nonlocal stderr_bytes
-            if proc.stderr is None:
-                return
-            try:
-                while True:
-                    chunk = proc.stderr.read(4096)
-                    if not chunk:
-                        break
-                    if stderr_bytes < max_stderr:
-                        keep = chunk[: max_stderr - stderr_bytes]
-                        stderr_chunks.append(keep)
-                        stderr_bytes += len(keep)
-            finally:
-                proc.stderr.close()
-
-        drain_thread = threading.Thread(target=_drain_stderr, daemon=True)
-        drain_thread.start()
+        drain_thread, stderr_chunks = _start_stderr_drain(proc.stderr)
         try:
             returncode = proc.wait(timeout=timeout_sec)
         except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
-            drain_thread.join(timeout=1.0)
+            _reap_subprocess(proc, drain_thread)
             print(f"Piper TTS Error: process timed out after {timeout_sec} seconds", file=sys.stderr)
             return False
         drain_thread.join(timeout=1.0)
@@ -486,7 +506,10 @@ def run_piper_tts(text, lang, output_path, conf, output_copy=None):
         print(f"Failed to run Piper TTS process: {redact_text(exc, text)}", file=sys.stderr)
         return False
     finally:
-        _safe_unlink(stage_path)
+        try:
+            _reap_subprocess(proc, drain_thread)
+        finally:
+            _safe_unlink(stage_path)
 
 
 # --- Request-Local Bounded gTTS Streaming Transport (No Global Monkeypatches) ---
@@ -773,9 +796,6 @@ def resolve_and_get_audio(item_text, lang, conf, output_copy=None):
     else:
         base_filename = os.path.join(tempfile.gettempdir(), f"tts_{hash_str}")
 
-    gtts_file = f"{base_filename}.mp3"
-    piper_file = f"{base_filename}.wav"
-
     # --- 3. TTS Logic ---
     gtts_cache_enabled = conf.get("gtts_cache_enabled", True)
     piper_cache_enabled = conf.get("piper_cache_enabled", False)
@@ -786,6 +806,8 @@ def resolve_and_get_audio(item_text, lang, conf, output_copy=None):
 
     if enable_gtts:
         validate_gtts_timeout(conf)
+    if enable_piper:
+        validate_piper_timeout(conf)
 
     current_engine = default_engine
     if cycle_tts and enable_gtts and enable_piper:
@@ -813,21 +835,57 @@ def resolve_and_get_audio(item_text, lang, conf, output_copy=None):
 
     for engine in engines_to_try:
         if engine == "Piper":
-            if piper_cache_enabled and _try_consume_cached_media(piper_file, output_copy=output_copy):
-                print("Found cached Piper file.")
-                return piper_file
-            print("Generating Piper TTS...")
-            if run_piper_tts(item_text, lang, piper_file, conf, output_copy=output_copy):
-                return piper_file
+            target_file = _ephemeral_or_target(base_filename, ".wav", cache_dir, piper_cache_enabled, output_copy)
+            result = _resolve_engine_audio(
+                "Piper",
+                run_piper_tts,
+                item_text,
+                lang,
+                target_file,
+                piper_cache_enabled,
+                cache_dir is None and not piper_cache_enabled and bool(output_copy),
+                conf,
+                output_copy,
+            )
+            if result:
+                return result
         elif engine == "gTTS":
-            if gtts_cache_enabled and _try_consume_cached_media(gtts_file, output_copy=output_copy):
-                print("Found cached gTTS file.")
-                return gtts_file
-            print("Generating gTTS...")
-            if run_gtts_with_timeout(item_text, lang, gtts_file, conf, output_copy=output_copy):
-                return gtts_file
+            target_file = _ephemeral_or_target(base_filename, ".mp3", cache_dir, gtts_cache_enabled, output_copy)
+            result = _resolve_engine_audio(
+                "gTTS",
+                run_gtts_with_timeout,
+                item_text,
+                lang,
+                target_file,
+                gtts_cache_enabled,
+                cache_dir is None and not gtts_cache_enabled and bool(output_copy),
+                conf,
+                output_copy,
+            )
+            if result:
+                return result
 
     return None
+
+
+def _ephemeral_or_target(base_filename, ext, cache_dir, cache_enabled, output_copy):
+    if cache_dir is None and not cache_enabled and output_copy:
+        return f"{base_filename}.{os.getpid()}.{uuid.uuid4().hex}{ext}"
+    return f"{base_filename}{ext}"
+
+
+def _resolve_engine_audio(engine, synth, item_text, lang, target_file, cache_enabled, ephemeral, conf, output_copy):
+    if cache_enabled and _try_consume_cached_media(target_file, output_copy=output_copy):
+        print(f"Found cached {engine} file.")
+        return target_file
+    print("Generating Piper TTS..." if engine == "Piper" else "Generating gTTS...")
+    try:
+        if synth(item_text, lang, target_file, conf, output_copy=output_copy):
+            return output_copy if ephemeral else target_file
+        return None
+    finally:
+        if ephemeral:
+            _safe_unlink(target_file)
 
 
 def synthesize_stateless(text, lang, conf, args):
