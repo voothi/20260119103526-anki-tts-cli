@@ -19,7 +19,6 @@ import threading
 import time
 import urllib.request
 import uuid
-import warnings
 
 # --- Paths & Setup ---
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -424,7 +423,10 @@ def _start_stderr_drain(pipe, max_bytes=65536):
         total = 0
         try:
             while True:
-                chunk = pipe.read(4096)
+                try:
+                    chunk = pipe.read(4096)
+                except OSError:
+                    break
                 if not chunk:
                     break
                 if total < max_bytes:
@@ -432,17 +434,17 @@ def _start_stderr_drain(pipe, max_bytes=65536):
                     chunks.append(keep)
                     total += len(keep)
         finally:
-            pipe.close()
+            try:
+                pipe.close()
+            except OSError:
+                pass
 
     thread = threading.Thread(target=_drain, daemon=True)
     thread.start()
     return thread, chunks
 
 
-def _terminate_windows_process_tree(root_pid):
-    import ctypes
-    from ctypes import wintypes
-
+def _configure_win32_process_api():
     class PROCESSENTRY32W(ctypes.Structure):
         _fields_ = [
             ("dwSize", wintypes.DWORD),
@@ -472,14 +474,17 @@ def _terminate_windows_process_tree(root_pid):
     kernel.WaitForSingleObject.restype = wintypes.DWORD
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel.CloseHandle.restype = wintypes.BOOL
+    return kernel, PROCESSENTRY32W
 
+
+def _snapshot_children_by_parent(kernel, entry_cls):
     snap = kernel.CreateToolhelp32Snapshot(0x00000002, 0)
     if not snap or snap == ctypes.c_void_p(-1).value:
-        return
+        return {}
     children_by_parent = {}
     try:
-        entry = PROCESSENTRY32W()
-        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        entry = entry_cls()
+        entry.dwSize = ctypes.sizeof(entry_cls)
         if kernel.Process32FirstW(snap, ctypes.byref(entry)):
             while True:
                 children_by_parent.setdefault(int(entry.th32ParentProcessID), []).append(int(entry.th32ProcessID))
@@ -487,7 +492,10 @@ def _terminate_windows_process_tree(root_pid):
                     break
     finally:
         kernel.CloseHandle(snap)
+    return children_by_parent
 
+
+def _collect_descendant_pids(children_by_parent, root_pid):
     descendants = []
     stack = list(children_by_parent.get(int(root_pid), ()))
     seen = {int(root_pid)}
@@ -498,32 +506,51 @@ def _terminate_windows_process_tree(root_pid):
         seen.add(pid)
         descendants.append(pid)
         stack.extend(children_by_parent.get(pid, ()))
+    return descendants
 
-    for pid in reversed(descendants):
-        handle = kernel.OpenProcess(0x00000001 | 0x00100000, False, pid)
-        if not handle:
-            continue
+
+def _terminate_pid_with_deadline(kernel, pid, deadline):
+    remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+    handle = kernel.OpenProcess(0x00000001 | 0x00100000, False, pid)
+    if not handle:
+        return
+    try:
+        kernel.TerminateProcess(handle, 1)
+        kernel.WaitForSingleObject(handle, remaining_ms)
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _terminate_windows_process_tree(root_pid, deadline_seconds=5.0):
+    kernel, entry_cls = _configure_win32_process_api()
+    children_by_parent = _snapshot_children_by_parent(kernel, entry_cls)
+    descendants = _collect_descendant_pids(children_by_parent, root_pid)
+    deadline = time.monotonic() + max(0.0, float(deadline_seconds))
+    for pid in [*reversed(descendants), int(root_pid)]:
+        _terminate_pid_with_deadline(kernel, pid, deadline)
+
+
+def _kill_proc_tree(proc):
+    if os.name == "nt" and proc.pid:
         try:
-            kernel.TerminateProcess(handle, 1)
-            kernel.WaitForSingleObject(handle, 5000)
-        finally:
-            kernel.CloseHandle(handle)
+            _terminate_windows_process_tree(proc.pid)
+        except OSError:
+            pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
 
 
 def _reap_subprocess(proc, drain_thread):
     try:
         if proc is not None and proc.poll() is None:
-            if os.name == "nt" and proc.pid:
-                try:
-                    _terminate_windows_process_tree(proc.pid)
-                except OSError:
-                    pass
-            if proc.poll() is None:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-            proc.wait(timeout=5)
+            _kill_proc_tree(proc)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
     finally:
         if drain_thread is not None:
             drain_thread.join(timeout=1.0)
@@ -555,6 +582,8 @@ def run_piper_tts(text, lang, output_path, conf, output_copy=None):
     ]
     proc = None
     drain_thread = None
+    drain_joined = False
+    reaped = False
 
     try:
         creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -570,9 +599,12 @@ def run_piper_tts(text, lang, output_path, conf, output_copy=None):
             returncode = proc.wait(timeout=timeout_sec)
         except subprocess.TimeoutExpired:
             _reap_subprocess(proc, drain_thread)
+            reaped = True
+            drain_joined = True
             print(f"Piper TTS Error: process timed out after {timeout_sec} seconds", file=sys.stderr)
             return False
         drain_thread.join(timeout=1.0)
+        drain_joined = True
         stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
         if returncode == 0 and os.path.exists(stage_path) and 0 < os.path.getsize(stage_path) <= MAX_AUDIO_BYTES:
             _publish_media_file(stage_path, output_path, output_copy=output_copy)
@@ -584,7 +616,8 @@ def run_piper_tts(text, lang, output_path, conf, output_copy=None):
         return False
     finally:
         try:
-            _reap_subprocess(proc, drain_thread)
+            if not reaped:
+                _reap_subprocess(proc, None if drain_joined else drain_thread)
         finally:
             _safe_unlink(stage_path)
 
