@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -37,20 +38,69 @@ STDERR_DIAG_LIMIT = 4096
 _GTTS_WORKER_LOCK = threading.Lock()
 _GTTS_ACTIVE_WORKERS = 0
 
+# --- Redaction & Validation ---
+
+_SECRET_PATTERN = re.compile(
+    r"(?i)(bearer\s+)\S+|((?:api[_-]?key|secret[_-]?token|token|secret|password)\s*[=:]\s*)\S+"
+)
+_WIN_DIR = r'(?:[^/\\:*?"<>|\r\n\'",;]+[/\\])*'
+_WIN_FILE = r'(?:[^\s/\\:*?"<>|\r\n\'",;]+(?: [^\s/\\:*?"<>|\r\n\'",;]+){0,3}\.[A-Za-z0-9]{1,8}|[^\s\'",;]+)'
+_POSIX_DIR = r'(?:[^/\r\n\'",;:]+/)*'
+_POSIX_FILE = r'(?:[^\s/\r\n\'",;:]+(?: [^\s/\r\n\'",;:]+){0,3}\.[A-Za-z0-9]{1,8}|[^\s\'",;]+)'
+_PATH_PATTERN = re.compile(
+    rf"(?<=['\"])(?:[A-Za-z]:[/\\][^'\"\r\n]+|/(?:home|Users|tmp|var)/[^'\"\r\n]+)(?=['\"])"
+    rf"|[A-Za-z]:[/\\]{_WIN_DIR}{_WIN_FILE}"
+    rf"|/(?:home|Users|tmp|var)/{_POSIX_DIR}{_POSIX_FILE}"
+)
+
+
+def redact_text(message, user_text=""):
+    text = str(message or "")
+    if user_text:
+        text = text.replace(user_text, "[REDACTED_TEXT]")
+    text = _SECRET_PATTERN.sub(
+        lambda m: (m.group(1) or m.group(2)) + "[REDACTED]",
+        text,
+    )
+    text = _PATH_PATTERN.sub("[REDACTED_PATH]", text)
+    if len(text) > STDERR_DIAG_LIMIT:
+        text = text[-STDERR_DIAG_LIMIT:]
+    return text
+
+
+_DEFAULT_LOCAL_CONFIG = {"anki_addon_path": "../20250421115831-anki-gtts-player", "overrides": {}}
+_LOCAL_CONFIG_ERROR = None
+
+
+def _parse_json_object(path, label):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            parsed = json.load(fh)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Invalid {label}: {redact_text(exc)}") from exc
+    if not isinstance(parsed, dict):
+        raise RuntimeError(f"Invalid {label}: expected JSON object")
+    return parsed
+
 
 def load_local_config():
     if not os.path.exists(LOCAL_CONFIG_PATH):
-        return {"anki_addon_path": "../20250421115831-anki-gtts-player", "overrides": {}}
+        return dict(_DEFAULT_LOCAL_CONFIG)
+    return _parse_json_object(LOCAL_CONFIG_PATH, "local config.json")
+
+
+def _init_local_config():
+    global _LOCAL_CONFIG_ERROR
     try:
-        with open(LOCAL_CONFIG_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {"anki_addon_path": "../20250421115831-anki-gtts-player", "overrides": {}}
+        return load_local_config()
+    except Exception as exc:
+        _LOCAL_CONFIG_ERROR = exc
+        return dict(_DEFAULT_LOCAL_CONFIG)
 
 
-LOCAL_CONF = load_local_config()
+LOCAL_CONF = _init_local_config()
 ANKI_ADDON_PATH = os.path.normpath(
-    os.path.join(SCRIPT_DIR, LOCAL_CONF.get("anki_addon_path", "../20250421115831-anki-gtts-player"))
+    os.path.join(SCRIPT_DIR, str(LOCAL_CONF.get("anki_addon_path") or _DEFAULT_LOCAL_CONFIG["anki_addon_path"]))
 )
 VENDOR_PATH = os.path.join(ANKI_ADDON_PATH, "vendor")
 DONOR_CONFIG_PATH = os.path.join(ANKI_ADDON_PATH, "config.json")
@@ -76,28 +126,6 @@ try:
     import pyperclip
 except ImportError:
     pyperclip = None
-
-
-# --- Redaction & Validation ---
-
-_SECRET_PATTERN = re.compile(
-    r"(?i)(bearer\s+)\S+|((?:api[_-]?key|secret[_-]?token|token|secret|password)\s*[=:]\s*)\S+"
-)
-_PATH_PATTERN = re.compile(r"[A-Za-z]:[/\\][^\s'\"]*[^\s'\",]|/(?:home|Users|tmp|var)/[^\s'\"]*[^\s'\",]")
-
-
-def redact_text(message, user_text=""):
-    text = str(message or "")
-    if user_text:
-        text = text.replace(user_text, "[REDACTED_TEXT]")
-    text = _SECRET_PATTERN.sub(
-        lambda m: (m.group(1) or m.group(2)) + "[REDACTED]",
-        text,
-    )
-    text = _PATH_PATTERN.sub("[REDACTED_PATH]", text)
-    if len(text) > STDERR_DIAG_LIMIT:
-        text = text[-STDERR_DIAG_LIMIT:]
-    return text
 
 
 def validate_engine_timeout(raw, key_name, max_sec=MAX_ENGINE_TIMEOUT_SEC):
@@ -218,20 +246,24 @@ def _state_lock_key(cache_dir, state_name):
 
 # --- Core Config & Cache Helpers ---
 
-def load_config():
-    conf = {}
-    if os.path.exists(DONOR_CONFIG_PATH):
-        try:
-            with open(DONOR_CONFIG_PATH, "r", encoding="utf-8") as f:
-                conf = json.load(f)
-        except Exception as e:
-            print(f"Error loading donor config: {redact_text(e)}", file=sys.stderr)
-
-    overrides = LOCAL_CONF.get("overrides", {})
+def _merge_config_overrides(conf, overrides):
+    if overrides is None:
+        return conf
+    if not isinstance(overrides, dict):
+        raise RuntimeError("Invalid local config.json: 'overrides' must be a JSON object")
     for key, value in overrides.items():
         if key != "comments":
             conf[key] = value
     return conf
+
+
+def load_config():
+    if _LOCAL_CONFIG_ERROR is not None:
+        raise _LOCAL_CONFIG_ERROR
+    conf = {}
+    if os.path.exists(DONOR_CONFIG_PATH):
+        conf = _parse_json_object(DONOR_CONFIG_PATH, "donor config.json")
+    return _merge_config_overrides(conf, LOCAL_CONF.get("overrides", {}))
 
 
 def sanitize_filename(text):
@@ -240,18 +272,17 @@ def sanitize_filename(text):
 
 
 def get_cache_dir(conf):
-    persistent_enabled = conf.get("persistent_cache_enabled", False)
-    custom_path = conf.get("persistent_cache_path", "").strip()
-
-    if persistent_enabled:
-        cache_dir = custom_path if custom_path else os.path.join(ANKI_ADDON_PATH, "user_cache")
-        if not os.path.exists(cache_dir):
-            try:
-                os.makedirs(cache_dir, exist_ok=True)
-            except OSError:
-                return None
-        return cache_dir
-    return None
+    if not conf.get("persistent_cache_enabled", False):
+        return None
+    custom_path = str(conf.get("persistent_cache_path") or "").strip()
+    cache_dir = custom_path if custom_path else os.path.join(ANKI_ADDON_PATH, "user_cache")
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+    except OSError as exc:
+        raise RuntimeError(f"Persistent cache directory is unavailable: {redact_text(exc)}") from exc
+    if not os.path.isdir(cache_dir):
+        raise RuntimeError("Persistent cache path is not a directory")
+    return cache_dir
 
 
 def _atomic_write_json(target_path, payload):
@@ -347,18 +378,30 @@ def _try_consume_cached_media(target_path, output_copy=None):
 
 # --- Audio Dictionary Lookup ---
 
-def find_in_audio_dictionary(text, lang, conf):
-    if not conf.get("audio_dictionary_enabled", False):
-        return None
+_UNSAFE_DICT_TOKENS = ("/", "\\", "..", "\x00")
 
-    root_path = conf.get("audio_dictionary_path", "").strip()
-    if not root_path or not os.path.exists(root_path):
-        return None
 
-    exclusions = conf.get("audio_dictionary_exclusions", [])
-    lang_map = conf.get("audio_dictionary_lang_map", {})
+def _is_safe_dict_segment(value):
+    text = str(value or "").strip()
+    if not text or text in (".", ".."):
+        return False
+    if any(tok in text for tok in _UNSAFE_DICT_TOKENS):
+        return False
+    return not os.path.isabs(text) and not re.match(r"^[A-Za-z]:", text)
 
-    # Exact language mapping precedes short-code normalization on '-' / '_'.
+
+def validate_audio_dictionary_cycle_limit(conf):
+    if "audio_dictionary_cycle_limit" not in conf:
+        return 2
+    raw = conf["audio_dictionary_cycle_limit"]
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        raise ValueError("Invalid audio_dictionary_cycle_limit: expected positive integer")
+    return raw
+
+
+def _resolve_audio_dict_folder(lang, lang_map):
+    if not _is_safe_dict_segment(lang):
+        raise ValueError("Invalid audio dictionary language parameter")
     default_short = _short_lang(lang)
     if lang in lang_map:
         target_folder = lang_map[lang]
@@ -366,6 +409,32 @@ def find_in_audio_dictionary(text, lang, conf):
         target_folder = lang_map[default_short]
     else:
         target_folder = default_short
+    if not _is_safe_dict_segment(target_folder):
+        raise ValueError("Invalid audio dictionary folder mapping")
+    return target_folder
+
+
+def _is_within_root(path, root_resolved):
+    try:
+        return Path(path).resolve().is_relative_to(root_resolved)
+    except (OSError, ValueError):
+        return False
+
+
+def find_in_audio_dictionary(text, lang, conf):
+    if not conf.get("audio_dictionary_enabled", False):
+        return None
+
+    lang_map = conf.get("audio_dictionary_lang_map", {})
+    target_folder = _resolve_audio_dict_folder(lang, lang_map)
+    cycle_limit = validate_audio_dictionary_cycle_limit(conf)
+
+    root_path = str(conf.get("audio_dictionary_path") or "").strip()
+    if not root_path or not os.path.exists(root_path):
+        return None
+
+    exclusions = conf.get("audio_dictionary_exclusions", [])
+    root_resolved = Path(root_path).resolve()
 
     clean_name = sanitize_filename(text)
     filename = f"{clean_name}.mp3"
@@ -382,6 +451,8 @@ def find_in_audio_dictionary(text, lang, conf):
     if candidates:
         candidates.sort()
         for path in candidates:
+            if not _is_within_root(path, root_resolved):
+                continue
             if exclusions and any(ex in path for ex in exclusions):
                 continue
             if os.path.exists(path) and os.path.getsize(path) > 0:
@@ -392,7 +463,6 @@ def find_in_audio_dictionary(text, lang, conf):
 
     cache_dir = get_cache_dir(conf)
     cycle_enabled = conf.get("audio_dictionary_cycle_enabled", False)
-    cycle_limit = max(1, conf.get("audio_dictionary_cycle_limit", 2))
     effective_count = min(len(valid_candidates), cycle_limit)
 
     if cycle_enabled and effective_count > 1:
@@ -530,12 +600,36 @@ def _terminate_windows_process_tree(root_pid, deadline_seconds=5.0):
         _terminate_pid_with_deadline(kernel, pid, deadline)
 
 
-def _kill_proc_tree(proc):
-    if os.name == "nt" and proc.pid:
+def _piper_popen_kwargs():
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NO_WINDOW}
+    return {"start_new_session": True}
+
+
+def _terminate_posix_process_group(pid):
+    killpg = getattr(os, "killpg", None)
+    if not callable(killpg):
+        return
+    try:
+        killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, OSError):
+        pass
+
+
+def _kill_platform_tree(pid):
+    if not pid:
+        return
+    if os.name == "nt":
         try:
-            _terminate_windows_process_tree(proc.pid)
+            _terminate_windows_process_tree(pid)
         except OSError:
             pass
+    else:
+        _terminate_posix_process_group(pid)
+
+
+def _kill_proc_tree(proc):
+    _kill_platform_tree(getattr(proc, "pid", None))
     if proc.poll() is None:
         try:
             proc.kill()
@@ -586,13 +680,12 @@ def run_piper_tts(text, lang, output_path, conf, output_copy=None):
     reaped = False
 
     try:
-        creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         proc = subprocess.Popen(
             command,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
-            creationflags=creation_flags,
+            **_piper_popen_kwargs(),
         )
         drain_thread, stderr_chunks = _start_stderr_drain(proc.stderr)
         try:
@@ -631,15 +724,25 @@ class _IPv4HTTPAdapter(HTTPAdapter):
         pool_kwargs["source_address"] = ("0.0.0.0", 0)
         return super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
 
+    def proxy_manager_for(self, proxy, **proxy_kwargs):
+        proxy_kwargs["source_address"] = ("0.0.0.0", 0)
+        return super().proxy_manager_for(proxy, **proxy_kwargs)
+
 
 class _CappedBytesIO(io.BytesIO):
-    """Memory-only sink capped at MAX_AUDIO_BYTES."""
+    """Memory-only sink capped at MAX_AUDIO_BYTES with cancellation and deadline enforcement."""
 
-    def __init__(self, max_bytes=MAX_AUDIO_BYTES):
+    def __init__(self, max_bytes=MAX_AUDIO_BYTES, deadline=None, cancel_event=None):
         super().__init__()
         self._max_bytes = max_bytes
+        self._deadline = deadline
+        self._cancel_event = cancel_event
 
     def write(self, data):
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            raise TimeoutError("gTTS synthesis cancelled")
+        if self._deadline is not None and time.monotonic() >= self._deadline:
+            raise TimeoutError("gTTS synthesis exceeded monotonic deadline")
         chunk = bytes(data)
         if self.tell() + len(chunk) > self._max_bytes:
             raise MemoryError("gTTS output exceeded byte cap")
@@ -705,6 +808,26 @@ def _set_active_ref(active_refs, refs_lock, key, value):
             active_refs[key] = value
 
 
+def _stream_gtts_fallback(tts, deadline, cancel_event):
+    if hasattr(tts, "write_to_fp"):
+        sink = _CappedBytesIO(MAX_AUDIO_BYTES, deadline=deadline, cancel_event=cancel_event)
+        tts.write_to_fp(sink)
+        data = sink.getvalue()
+    else:
+        stage = _private_stage_path(os.path.join(tempfile.gettempdir(), "gtts_stub.mp3"), ".mp3")
+        try:
+            tts.save(stage)
+            with open(stage, "rb") as fh:
+                data = fh.read(MAX_AUDIO_BYTES + 1)
+        finally:
+            _safe_unlink(stage)
+    if cancel_event.is_set() or time.monotonic() >= deadline:
+        raise TimeoutError("gTTS synthesis exceeded monotonic deadline")
+    if not data or len(data) > MAX_AUDIO_BYTES:
+        raise MemoryError("gTTS output empty or exceeded byte cap")
+    return data
+
+
 def _stream_gtts_memory(text, lang, deadline, cancel_event, active_refs, refs_lock=None):
     lock = refs_lock if refs_lock is not None else threading.Lock()
     tts = gTTS(text=text, lang=lang, lang_check=False, slow=False)
@@ -725,12 +848,13 @@ def _stream_gtts_memory(text, lang, deadline, cancel_event, active_refs, refs_lo
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError("gTTS synthesis exceeded monotonic deadline")
+                    bounded = max(0.001, remaining)
                     resp = sess.send(
                         pr,
                         stream=True,
                         proxies=proxies,
                         verify=True,
-                        timeout=(remaining, remaining),
+                        timeout=(bounded, bounded),
                     )
                     _set_active_ref(active_refs, lock, "response", resp)
                     try:
@@ -745,40 +869,38 @@ def _stream_gtts_memory(text, lang, deadline, cancel_event, active_refs, refs_lo
             raise RuntimeError("gTTS produced empty audio")
         return bytes(out)
 
-    if hasattr(tts, "write_to_fp"):
-        sink = _CappedBytesIO(MAX_AUDIO_BYTES)
-        tts.write_to_fp(sink)
-        data = sink.getvalue()
-        if not data:
-            raise RuntimeError("gTTS produced empty audio")
-        return data
-
-    # Support minimal test stubs exposing only gTTS.save(destination).
-    stage = _private_stage_path(os.path.join(tempfile.gettempdir(), "gtts_stub.mp3"), ".mp3")
-    try:
-        tts.save(stage)
-        with open(stage, "rb") as fh:
-            data = fh.read(MAX_AUDIO_BYTES + 1)
-        if not data or len(data) > MAX_AUDIO_BYTES:
-            raise MemoryError("gTTS output empty or exceeded byte cap")
-        return data
-    finally:
-        _safe_unlink(stage)
+    return _stream_gtts_fallback(tts, deadline, cancel_event)
 
 
 def _acquire_gtts_worker_slot():
     global _GTTS_ACTIVE_WORKERS
     with _GTTS_WORKER_LOCK:
         if _GTTS_ACTIVE_WORKERS >= MAX_GTTS_WORKERS:
-            return False
+            return None
         _GTTS_ACTIVE_WORKERS += 1
-        return True
+        return {"released": False}
 
 
-def _release_gtts_worker_slot():
+def _release_gtts_worker_slot(slot_state=None):
     global _GTTS_ACTIVE_WORKERS
     with _GTTS_WORKER_LOCK:
+        if slot_state is not None:
+            if slot_state.get("released"):
+                return
+            slot_state["released"] = True
         _GTTS_ACTIVE_WORKERS = max(0, _GTTS_ACTIVE_WORKERS - 1)
+
+
+def _close_response_socket(resp):
+    fp = getattr(getattr(resp, "raw", None), "_fp", None)
+    inner = getattr(fp, "fp", None)
+    raw = getattr(inner, "raw", None)
+    sock = getattr(raw, "_sock", None)
+    if sock is not None:
+        try:
+            sock.close()
+        except Exception:
+            pass
 
 
 def _abort_active_refs(active_refs, refs_lock):
@@ -786,6 +908,7 @@ def _abort_active_refs(active_refs, refs_lock):
         resp = active_refs.pop("response", None)
         sess = active_refs.pop("session", None)
     if resp is not None:
+        _close_response_socket(resp)
         try:
             resp.close()
         except Exception:
@@ -798,7 +921,8 @@ def _abort_active_refs(active_refs, refs_lock):
 
 
 def _synthesize_gtts_bytes_bounded(text, lang, timeout_sec):
-    if not _acquire_gtts_worker_slot():
+    slot_state = _acquire_gtts_worker_slot()
+    if not slot_state:
         raise RuntimeError("gTTS worker ceiling reached.")
 
     deadline = time.monotonic() + timeout_sec
@@ -821,33 +945,36 @@ def _synthesize_gtts_bytes_bounded(text, lang, timeout_sec):
                     result["error"] = exc
         finally:
             done_event.set()
-            _release_gtts_worker_slot()
+            _release_gtts_worker_slot(slot_state)
 
-    thread = threading.Thread(target=_worker, daemon=True)
-    thread.start()
+    try:
+        thread = threading.Thread(target=_worker, daemon=True)
+        thread.start()
 
-    remaining = max(0.0, deadline - time.monotonic())
-    finished = done_event.wait(timeout=remaining)
+        remaining = max(0.0, deadline - time.monotonic())
+        finished = done_event.wait(timeout=remaining)
 
-    if not finished:
-        with state_lock:
-            result["fenced"] = True
-            result["data"] = None
-        cancel_event.set()
-        _abort_active_refs(active_refs, refs_lock)
+        if not finished:
+            with state_lock:
+                result["fenced"] = True
+                result["data"] = None
+            cancel_event.set()
+            _abort_active_refs(active_refs, refs_lock)
+            thread.join(timeout=0.05)
+            raise TimeoutError(f"gTTS timed out after {timeout_sec} seconds.")
+
         thread.join(timeout=0.05)
-        raise TimeoutError(f"gTTS timed out after {timeout_sec} seconds.")
+        with state_lock:
+            error = result["error"]
+            data = result["data"]
 
-    thread.join(timeout=0.05)
-    with state_lock:
-        error = result["error"]
-        data = result["data"]
-
-    if error is not None:
-        raise error
-    if not data:
-        raise RuntimeError("gTTS produced empty audio")
-    return data
+        if error is not None:
+            raise error
+        if not data:
+            raise RuntimeError("gTTS produced empty audio")
+        return data
+    finally:
+        _release_gtts_worker_slot(slot_state)
 
 
 def run_gtts_with_timeout(text, lang, output_path, conf, output_copy=None):
@@ -1057,6 +1184,8 @@ def _run_main(args, parser):
         return
 
     if "|||" in text:
+        if args.output:
+            raise ValueError("Cannot combine --output with multi-segment '|||' input")
         tokens = [t.strip() for t in text.split("|||") if t.strip()]
         if not tokens:
             print("Error: No valid tokens after splitting delimiter.", file=sys.stderr)
